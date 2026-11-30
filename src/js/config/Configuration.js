@@ -16,6 +16,237 @@
         return 0;
     };
 
+    var setOwn = function(obj, key, value)
+    {
+        if (key === "__proto__")
+        {
+            // as JSON.parse does: an own property, not the prototype
+            Object.defineProperty(obj, key, { "value": value, "writable": true, "enumerable": true, "configurable": true });
+        }
+        else
+        {
+            obj[key] = value;
+        }
+    };
+
+    /**
+     * Copies a value exactly as JSON.parse(JSON.stringify(value)) would - toJSON(), dropped functions and undefined
+     * values, nulls in arrays, non-finite numbers as null - without building and parsing the intermediate string.
+     *
+     * Configuration is copied every time it's merged, so this is on a hot path.
+     *
+     * @return the copy, or undefined where JSON.stringify would leave the value out
+     */
+    var jsonCopy = function(value, key)
+    {
+        var type = typeof(value);
+
+        // the common cases first
+        if (type === "string" || type === "boolean")
+        {
+            return value;
+        }
+        if (type === "number")
+        {
+            return jsonNumber(value);
+        }
+        if (value === null)
+        {
+            return null;
+        }
+        if (type === "undefined" || type === "symbol")
+        {
+            return undefined;
+        }
+
+        // objects, functions and bigints: toJSON() first, if they have it
+        if (typeof(value.toJSON) === "function")
+        {
+            value = value.toJSON(String(key));
+        }
+
+        return jsonValue(value);
+    };
+
+    // JSON writes -0 as 0, and non-finite numbers as null
+    var jsonNumber = function(value)
+    {
+        return isFinite(value) ? (value === 0 ? 0 : value) : null;
+    };
+
+    // the copy of a value that toJSON() has already been applied to
+    var jsonValue = function(value)
+    {
+        if (value !== null && typeof(value) === "object")
+        {
+            var i;
+
+            if (Array.isArray(value))
+            {
+                var array = [];
+                for (i = 0; i < value.length; i++)
+                {
+                    var item = jsonCopy(value[i], i);
+                    array.push(item === undefined ? null : item);
+                }
+                return array;
+            }
+
+            var proto = Object.getPrototypeOf(value);
+            if (proto !== Object.prototype && proto !== null)
+            {
+                // boxed primitives are written as the primitive (checked by tag, so it works across frames)
+                var tag = Object.prototype.toString.call(value);
+                if (tag === "[object Number]") {
+                    return jsonNumber(Number(value));
+                }
+                if (tag === "[object String]") {
+                    return String(value);
+                }
+                if (tag === "[object Boolean]") {
+                    return Boolean.prototype.valueOf.call(value);
+                }
+            }
+
+            var obj = {};
+            var keys = Object.keys(value);
+            for (i = 0; i < keys.length; i++)
+            {
+                var v = jsonCopy(value[keys[i]], keys[i]);
+                if (v !== undefined)
+                {
+                    setOwn(obj, keys[i], v);
+                }
+            }
+            return obj;
+        }
+
+        switch (typeof(value))
+        {
+            case "string":
+            case "boolean":
+                return value;
+
+            case "number":
+                return jsonNumber(value);
+
+            case "bigint":
+                throw new TypeError("Do not know how to serialize a BigInt");
+        }
+
+        // null stays null; undefined, functions and symbols are left out
+        return value === null ? null : undefined;
+    };
+
+    /**
+     * Copies an evaluated configuration result. Every array and object in a result was created by the merge, and
+     * anything else in it (strings, numbers, functions, ...) is held by reference, so copying the arrays and plain
+     * objects gives a result identical to evaluating again.
+     */
+    var copyResult = function(value)
+    {
+        if (Array.isArray(value))
+        {
+            var array = [];
+            for (var i = 0; i < value.length; i++)
+            {
+                array.push(copyResult(value[i]));
+            }
+            return array;
+        }
+
+        if (value !== null && typeof(value) === "object")
+        {
+            var proto = Object.getPrototypeOf(value);
+            if (proto === Object.prototype || proto === null)
+            {
+                var obj = {};
+                var keys = Object.keys(value);
+                for (var k = 0; k < keys.length; k++)
+                {
+                    setOwn(obj, keys[k], copyResult(value[keys[k]]));
+                }
+                return obj;
+            }
+        }
+
+        return value;
+    };
+
+    /**
+     * Whether a block condition is plain JSON data (strings, finite numbers, booleans, null, plain objects and arrays
+     * of those), and so can be identified by its JSON text.
+     */
+    var isPlainData = function(value)
+    {
+        if (value === null) {
+            return true;
+        }
+
+        switch (typeof(value))
+        {
+            case "string":
+            case "boolean":
+                return true;
+
+            case "number":
+                return isFinite(value);
+
+            case "object":
+            {
+                if (Array.isArray(value))
+                {
+                    for (var i = 0; i < value.length; i++)
+                    {
+                        if (!isPlainData(value[i])) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+
+                // (an object from another frame counts as plain too)
+                if (!$.isPlainObject(value)) {
+                    return false;
+                }
+
+                for (var k in value)
+                {
+                    if (Object.prototype.hasOwnProperty.call(value, k) && !isPlainData(value[k])) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+
+        return false;
+    };
+
+    /**
+     * A key that identifies a block's evaluator and condition, so that blocks with the same evaluator and an equal
+     * condition are only evaluated once per evaluate() call. Null if the condition isn't plain data (it might hold a
+     * function, say), in which case the block is always evaluated on its own.
+     */
+    var conditionKey = function(block)
+    {
+        var condition = block.condition;
+        if (typeof(condition) === "undefined") {
+            return block.evaluator + "\u0000u";
+        }
+
+        if (!isPlainData(condition)) {
+            return null;
+        }
+
+        return block.evaluator + "\u0000j" + JSON.stringify(condition);
+    };
+
+    /**
+     * The most evaluated results kept per configuration instance.
+     */
+    var MAX_CACHED_RESULTS = 100;
+
     /**
      * CONFIGURATION SERVICE
      *
@@ -125,6 +356,10 @@
             this.subscriptions = {};
             this.subscriptionsCount = 0;
 
+            // evaluate() caches its results, by the blocks that applied - see resetCache()
+            this.cacheEnabled = true;
+            this.resetCache();
+
             this.generateBindingKey = function()
             {
                 return Ratchet.toLinearForm.apply(this,arguments);
@@ -172,47 +407,66 @@
 
                 var copyOf = function(thing)
                 {
-                    var copy = null;
-
                     if (isArray(thing) || isObject(thing))
                     {
-                        copy = JSON.parse(JSON.stringify(thing));
-                    }
-                    else
-                    {
-                        copy = Ratchet.copyOf(thing);
+                        return jsonCopy(thing, "");
                     }
 
-                    return copy;
+                    // anything else (strings, numbers, booleans, functions, ...) - Ratchet.copyOf() hands these back
+                    // as they are
+                    return thing;
                 };
 
+                // finds the element of the array that the object merges into: an equal string, or an object with
+                // the same _key, key or action.  merging a list of n items into one of m items calls this n times,
+                // so the object's type and identifying fields are worked out once rather than for every element.
                 var indexInArray = function(array, object) {
 
-                    for (var i = 0; i < array.length; i++) {
+                    var i, item;
 
-                        if (Ratchet.isString(object)) {
-
-                            if (Ratchet.isString(array[i]) && array[i] == object)
+                    if (typeof(object) === "string")
+                    {
+                        for (i = 0; i < array.length; i++)
+                        {
+                            if (typeof(array[i]) === "string" && array[i] == object)
                             {
                                 return i;
                             }
+                        }
 
-                        } else if (Ratchet.isObject(object)) {
+                        return -1;
+                    }
 
-                            if (object._key && array[i]._key) {
-                                if (array[i]._key == object._key) {
-                                    return i;
-                                }
+                    if (!isObject(object))
+                    {
+                        return -1;
+                    }
+
+                    var _key = object._key;
+                    var key = object.key;
+                    var action = object.action;
+                    if (!_key && !key && !action)
+                    {
+                        return -1;
+                    }
+
+                    for (i = 0; i < array.length; i++)
+                    {
+                        item = array[i];
+
+                        if (_key && item._key) {
+                            if (item._key == _key) {
+                                return i;
                             }
-                            if (object.key && array[i].key) {
-                                if (array[i].key == object.key) {
-                                    return i;
-                                }
+                        }
+                        if (key && item.key) {
+                            if (item.key == key) {
+                                return i;
                             }
-                            if (object.action && array[i].action) {
-                                if (array[i].action == object.action) {
-                                    return i;
-                                }
+                        }
+                        if (action && item.action) {
+                            if (item.action == action) {
+                                return i;
                             }
                         }
                     }
@@ -372,6 +626,7 @@
             var blockKey = "b-" + Ratchet.padLeft(count, 5);
             this.blocks[blockKey] = block;
             this.blockKeys.push(blockKey);
+            this.resetCache();
 
             // fire any listeners
             if (this.subscriptionsCount > 0)
@@ -400,6 +655,7 @@
             if (block)
             {
                 delete this.blocks[blockKey];
+                this.resetCache();
 
                 // fire any listeners
                 var listenerConfig = {};
@@ -455,8 +711,12 @@
             }
 
             // figure out which blocks to apply
+            //
+            // many blocks share an evaluator and condition (e.g. all the config for one page), so each distinct
+            // evaluator + condition is evaluated once per call and the answer reused for the others
             var orderedBlockKeys = [];
             var keepers = {};
+            var answers = {};
             for (var z = 0; z < this.blockKeys.length; z++)
             {
                 var blockKey = this.blockKeys[z];
@@ -479,8 +739,28 @@
                     }
                     else
                     {
+                        // the condition's key is worked out once per block (false: not plain data, never shared)
+                        var ckey = this.conditionKeys[blockKey];
+                        if (typeof(ckey) === "undefined")
+                        {
+                            ckey = conditionKey(block) || false;
+                            this.conditionKeys[blockKey] = ckey;
+                        }
+
                         // evaluate
-                        var valid = evaluatorInstance.evaluate(self, context, block.condition, observableHolder);
+                        var valid;
+                        if (ckey && Object.prototype.hasOwnProperty.call(answers, ckey))
+                        {
+                            valid = answers[ckey];
+                        }
+                        else
+                        {
+                            valid = evaluatorInstance.evaluate(self, context, block.condition, observableHolder);
+                            if (ckey) {
+                                answers[ckey] = valid;
+                            }
+                        }
+
                         if (valid)
                         {
                             // valid, so keep it
@@ -515,6 +795,21 @@
                 return defaultCompare(block_a.order, block_b.order);
             });
 
+            // the result depends only on which blocks apply (and noRemove), so if we've merged this set of blocks
+            // before, hand back a copy of that result rather than merging them all again.  a result is kept the
+            // second time its set of blocks comes up, so a one-off evaluation doesn't pay for a copy.
+            var cacheKey = null;
+            if (this.cacheEnabled)
+            {
+                cacheKey = (noRemove ? "1:" : "0:") + orderedBlockKeys.join(",");
+
+                var cached = this.cachedResults[cacheKey];
+                if (cached)
+                {
+                    return copyResult(cached);
+                }
+            }
+
             // now apply
             var result = {};
             for (var i = 0; i < orderedBlockKeys.length; i++)
@@ -538,7 +833,47 @@
                 self.merge(config, result, replace, noRemove);
             }
 
+            if (cacheKey !== null)
+            {
+                if (this.seenResults[cacheKey])
+                {
+                    if (this.cachedResultsCount >= MAX_CACHED_RESULTS)
+                    {
+                        this.cachedResults = {};
+                        this.cachedResultsCount = 0;
+                    }
+
+                    // keep our own copy - the caller is free to change the one it gets
+                    this.cachedResults[cacheKey] = copyResult(result);
+                    this.cachedResultsCount++;
+                }
+                else
+                {
+                    if (this.seenResultsCount >= MAX_CACHED_RESULTS * 10)
+                    {
+                        this.seenResults = {};
+                        this.seenResultsCount = 0;
+                    }
+
+                    this.seenResults[cacheKey] = true;
+                    this.seenResultsCount++;
+                }
+            }
+
             return result;
+        },
+
+        /**
+         * Forgets cached evaluate() results.  Adding or releasing a block does this automatically.  Call it after
+         * changing a block that was already added (or set cacheEnabled to false to not cache at all).
+         */
+        resetCache: function()
+        {
+            this.cachedResults = {};
+            this.cachedResultsCount = 0;
+            this.seenResults = {};
+            this.seenResultsCount = 0;
+            this.conditionKeys = {};
         },
 
         /**
@@ -694,6 +1029,7 @@
         clone: function(empty)
         {
             var x = new configClass();
+            x.cacheEnabled = this.cacheEnabled;
 
             for (var instanceId in this.evaluatorInstances)
             {
@@ -713,10 +1049,10 @@
                 {
                     var blockKey = this.blockKeys[z];
 
-                    x.blocks[blockKey] = JSON.parse(JSON.stringify(this.blocks[blockKey]));
+                    x.blocks[blockKey] = jsonCopy(this.blocks[blockKey], "");
                 }
 
-                x.blockKeys = JSON.parse(JSON.stringify(this.blockKeys));
+                x.blockKeys = this.blockKeys.slice();
 
                 for (var subscriptionId in this.subscriptions)
                 {
@@ -742,6 +1078,7 @@
         {
             this.blocks = {};
             this.blockKeys = [];
+            this.resetCache();
 
             // reset block counter
             this.uniqueCount(null, 0);
@@ -760,6 +1097,7 @@
             // keys are generated at runtime
             this.blocks = {};
             this.blockKeys = [];
+            this.resetCache();
 
             // reset block counter
             this.uniqueCount(null, 0);
@@ -794,7 +1132,7 @@
             {
                 var blockKey = configuration.blockKeys[z];
 
-                this.add(JSON.parse(JSON.stringify(configuration.blocks[blockKey])));
+                this.add(jsonCopy(configuration.blocks[blockKey], ""));
             }
 
             for (var subscriptionId in configuration.subscriptions) {
